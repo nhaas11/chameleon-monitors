@@ -1,0 +1,15 @@
+{
+    "KPlugin": {
+        "Id": "chameleon-monitors",
+        "Name": "Chameleon Monitors",
+        "Description": "Adds \"Always Open on …\" to the window menu (Extensions), to choose which monitor an app opens on",
+        "Authors": [{"Name": "Gumshoe.Tech"}],
+        "License": "MIT",
+        "Version": "0.1",
+        "Website": "https://github.com/nhaas11/chameleon-monitors",
+        "EnabledByDefault": true
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js",
+    "KPackageStructure": "KWin/Script"
+}

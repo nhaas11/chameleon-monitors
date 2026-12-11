@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=tech.gumshoe.ChameleonMonitors
+Exec=/usr/bin/chameleon-monitors --service

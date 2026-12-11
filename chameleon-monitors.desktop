@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Chameleon Monitors
+GenericName=Open Apps on a Monitor
+Comment=Choose which monitor an app opens on
+Exec=chameleon-monitors
+Icon=chameleon-monitors
+Terminal=false
+Categories=System;Settings;Qt;
+Keywords=chameleon;monitor;screen;display;window;rule;open on;
+StartupNotify=true

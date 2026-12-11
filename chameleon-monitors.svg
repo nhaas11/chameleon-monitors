@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#0c2d2f"/>
+  <!-- two monitors; a chameleon-green window sits on the right one -->
+  <rect x="7" y="17" width="23" height="17" rx="2" fill="#9be7c4"/>
+  <rect x="34" y="17" width="23" height="17" rx="2" fill="#9be7c4"/>
+  <rect x="38" y="21" width="15" height="10" rx="1.5" fill="#5fd4a0"/>
+  <rect x="38" y="21" width="15" height="2.5" fill="#e9b949"/>
+  <rect x="16" y="34" width="5" height="6" fill="#9be7c4"/>
+  <rect x="43" y="34" width="5" height="6" fill="#9be7c4"/>
+  <rect x="11" y="40" width="15" height="3" rx="1.5" fill="#9be7c4"/>
+  <rect x="38" y="40" width="15" height="3" rx="1.5" fill="#9be7c4"/>
+</svg>
