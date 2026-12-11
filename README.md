@@ -2,22 +2,27 @@
 
 Part of [Chameleon Tweaks](https://github.com/nhaas11/chameleon-tweaks): everyday system settings for openSUSE.
 
-Choose which monitor an app opens on, right from its window:
+Choose which monitor and which virtual desktop an app opens on, right from its window:
 
 1. Right-click the window's title bar (or press Alt+F3).
 2. Open **Extensions**.
-3. Pick **Always Open on Left Monitor** (or Right, Middle, …).
+3. Pick **Always Open on Left Monitor** (or Right, Middle, …), or **Always Open on Desktop 2**
+   (each virtual desktop is listed by its name).
 
-The window moves there now, and the app opens on that monitor from then on. **Open on Any
-Monitor** in the same menu undoes it. The entries appear when more than one monitor is connected.
+The window moves there now, and the app opens there from then on. An app can have both a monitor
+and a desktop. **Open on Any Monitor** and **Open on Any Desktop** in the same menu undo each one.
+Monitor entries appear when more than one monitor is connected, desktop entries when you have more
+than one virtual desktop.
 
-Behind the scenes this saves an ordinary KDE window rule ("Screen: apply initially" for the
-app), the same one you could make in System Settings › Window Rules, where it also shows up as
-"*App* on *monitor* (Chameleon Monitors)". The rule only chooses where the app opens: you can
-still move its windows anywhere. If you change which monitor is primary, the rules are updated
+Behind the scenes this saves one ordinary KDE window rule per app ("Screen" and/or "Virtual
+Desktop", set to *apply initially*), the same one you could make in System Settings › Window Rules,
+where it shows up as, for example, "Firefox on DP-1, desktop “Desktop 2” (Chameleon Monitors)".
+Desktops are saved by KDE's id for them, so renaming or reordering desktops doesn't break the rule.
+The rule only chooses where the app opens: you can still move its windows anywhere. If you change which monitor is primary, the rules are updated
 to keep pointing at the same monitors. Removing Chameleon Monitors leaves the rules working.
 
-Open **Chameleon Monitors** from the application menu to see the remembered apps and remove them.
+Open **Chameleon Monitors** from the application menu to see the remembered apps, change their
+monitor or desktop with the drop-downs, or remove them.
 
 ## Install
 

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Chameleon Monitors: choose which monitor an app opens on.
+"""Chameleon Monitors: choose which monitor and virtual desktop an app opens on.
 
 Part of Chameleon Tweaks. A KWin script adds "Always Open on …" to every window's menu (Extensions). Choosing
-a monitor saves an ordinary KDE window rule (kwinrulesrc): "Screen: apply initially" for the app's window class.
+a monitor or desktop saves an ordinary KDE window rule (kwinrulesrc): "Screen" and/or "Virtual Desktop", "apply
+initially", for the app's window class (one rule per app).
 KWin scripts can't write settings, so the script asks this program over D-Bus (--service, started by D-Bus
 when needed). Without arguments it opens a small window that lists the remembered apps.
 
 Rules are written with kwriteconfig6, KDE's own tool, so the rest of kwinrulesrc (your other rules) stays
-exactly as it is. Our rules are recognised by their description: "<App> on <monitor> (Chameleon Monitors)".
+exactly as it is. Our rules are recognised by their description, e.g. "<App> on DP-1, desktop “Desktop 2” (Chameleon
+Monitors)".
 """
 import configparser
 import json
@@ -15,21 +17,25 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
 from PyQt6.QtCore import QCoreApplication, QObject, QTimer, pyqtClassInfo, pyqtSlot
-from PyQt6.QtDBus import QDBusAbstractAdaptor, QDBusConnection, QDBusMessage
+from PyQt6.QtDBus import QDBus, QDBusAbstractAdaptor, QDBusConnection, QDBusMessage
 
 APP_NAME = "Chameleon Monitors"
-VERSION = "0.1"
+VERSION = "0.2"
 SCRIPT_ID = "chameleon-monitors"
 DBUS_NAME = "tech.gumshoe.ChameleonMonitors"
 MARK = " (Chameleon Monitors)"
-DESCRIPTION_RE = re.compile(r"^(?P<app>.*) on (?P<monitor>[^ ]+) \(Chameleon Monitors\)$")
-SCREEN_APPLY_INITIALLY = "3"     # KWin rule policy: set when the window opens; you can still move it
+# "<App> on DP-1 (…)", "<App> on desktop “Work” (…)" or "<App> on DP-1, desktop “Work” (…)"
+DESCRIPTION_RE = re.compile(r"^(?P<app>.*?) on (?:(?P<monitor>[A-Za-z0-9._-]+)(?:, )?)?"
+                            r"(?:desktop “(?P<desktop>[^”]*)”)? \(Chameleon Monitors\)$")
+APPLY_INITIALLY = "3"            # KWin rule policy: set when the window opens; you can still move it
 MATCH_EXACT = "1"
 MONITOR_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+DESKTOP_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 IDLE_QUIT_MS = 30_000
 
 
@@ -62,18 +68,38 @@ def valid_class(window_class: str) -> bool:
     return 0 < len(window_class) <= 200 and not any(c in window_class for c in "\n\r[]")
 
 
+KEEP = object()        # update(): leave this part of the rule as it is
+
+
 def remembered(path: Path | None = None) -> list[dict]:
-    """Our rules: [{"id", "app", "monitor", "wmclass", "screen"}], in kwinrulesrc order."""
+    """Our rules, in kwinrulesrc order: [{"id", "app", "wmclass", "monitor", "screen", "desktop", "desktop_name"}].
+    "monitor" (a name) and "desktop" (KWin's id for a virtual desktop) are None when not chosen."""
     parser = read_config(path or rules_file())
+    names = {d["id"]: d["name"] for d in virtual_desktops()}
     result = []
     for group in parser.sections():
-        description = parser.get(group, "Description", fallback="")
-        match = DESCRIPTION_RE.match(description)
+        match = DESCRIPTION_RE.match(parser.get(group, "Description", fallback=""))
         if not match or not parser.has_option(group, "wmclass"):
             continue
-        result.append({"id": group, "app": match["app"], "monitor": match["monitor"],
-                       "wmclass": parser.get(group, "wmclass"), "screen": parser.get(group, "screen", fallback="")})
+        monitor = match["monitor"] if parser.has_option(group, "screenrule") else None
+        desktop = parser.get(group, "desktops", fallback="").split(",")[0] or None
+        desktop = desktop if parser.has_option(group, "desktopsrule") else None
+        if not monitor and not desktop:
+            continue
+        result.append({"id": group, "app": match["app"], "wmclass": parser.get(group, "wmclass"),
+                       "monitor": monitor, "screen": parser.get(group, "screen", fallback=""),
+                       "desktop": desktop, "desktop_name": names.get(desktop) or match["desktop"] or desktop})
     return result
+
+
+def describe(app: str, monitor: str | None, desktop_name: str | None) -> str:
+    """The rule's description, as System Settings shows it: "Firefox on DP-1, desktop “Work” (Chameleon Monitors)"."""
+    places = []
+    if monitor:
+        places.append(monitor)
+    if desktop_name:
+        places.append("desktop “" + desktop_name.replace("”", "").replace("“", "") + "”")
+    return f"{app} on {', '.join(places)}{MARK}"
 
 
 def rule_order(parser: configparser.RawConfigParser) -> tuple[str, list[str]]:
@@ -90,38 +116,99 @@ def write_order(path: Path, key: str, rules: list[str]) -> None:
         kwrite(path, "General", "count", str(len(rules)))
 
 
-def remember(window_class: str, app: str, index: int, monitor: str, path: Path | None = None) -> str:
-    """Save (or update) the rule that opens this app on this monitor. Returns the rule's id."""
+def delete_rule(path: Path, rule_id: str) -> None:
+    for key in list(read_config(path).options(rule_id)):
+        kwrite(path, rule_id, key, None)
+    key, rules = rule_order(read_config(path))
+    if rule_id in rules:
+        write_order(path, key, [r for r in rules if r != rule_id])
+
+
+def update(window_class: str, app: str = "", monitor=KEEP, desktop=KEEP, path: Path | None = None) -> str | None:
+    """Set or clear where this app opens. monitor: (index, name) or None; desktop: (id, name) or None.
+    The app keeps one rule for both; with neither left, the rule goes. Returns the rule's id, or None."""
     path = path or rules_file()
     if not valid_class(window_class):
         raise ValueError("unusable window class")
-    if not MONITOR_RE.match(monitor) or not 0 <= index < 16:
-        raise ValueError("unusable monitor")
+    if monitor not in (KEEP, None):
+        index, name = monitor
+        if not MONITOR_RE.match(name) or not 0 <= index < 16:
+            raise ValueError("unusable monitor")
+    if desktop not in (KEEP, None):
+        ident, name = desktop
+        if not DESKTOP_ID_RE.match(ident) or not 0 < len(name) <= 80 or "\n" in name:
+            raise ValueError("unusable desktop")
     existing = next((r for r in remembered(path) if r["wmclass"] == window_class), None)
+    old_monitor = (int(existing["screen"] or 0), existing["monitor"]) if existing and existing["monitor"] else None
+    old_desktop = (existing["desktop"], existing["desktop_name"]) if existing and existing["desktop"] else None
+    new_monitor = old_monitor if monitor is KEEP else monitor
+    new_desktop = old_desktop if desktop is KEEP else desktop
+    if not new_monitor and not new_desktop:
+        if existing:
+            delete_rule(path, existing["id"])
+        return None
     app = " ".join((app or (existing["app"] if existing else "") or window_class).split())[:80]
     rule_id = existing["id"] if existing else str(uuid.uuid4())
-    for key, value in (("Description", f"{app} on {monitor}{MARK}"), ("screen", str(index)),
-                       ("screenrule", SCREEN_APPLY_INITIALLY), ("wmclass", window_class),
-                       ("wmclassmatch", MATCH_EXACT)):
-        kwrite(path, rule_id, key, value)
+    kwrite(path, rule_id, "Description", describe(app, new_monitor and new_monitor[1], new_desktop and new_desktop[1]))
+    kwrite(path, rule_id, "screen", str(new_monitor[0]) if new_monitor else None)
+    kwrite(path, rule_id, "screenrule", APPLY_INITIALLY if new_monitor else None)
+    kwrite(path, rule_id, "desktops", new_desktop[0] if new_desktop else None)
+    kwrite(path, rule_id, "desktopsrule", APPLY_INITIALLY if new_desktop else None)
+    kwrite(path, rule_id, "wmclass", window_class)
+    kwrite(path, rule_id, "wmclassmatch", MATCH_EXACT)
     key, rules = rule_order(read_config(path))
     if rule_id not in rules:
         write_order(path, key, rules + [rule_id])
     return rule_id
 
 
+def remember(window_class: str, app: str, index: int, monitor: str, path: Path | None = None) -> str:
+    """Open this app on this monitor (index: KWin's priority order). Returns the rule's id."""
+    return update(window_class, app, monitor=(index, monitor), path=path)
+
+
+def remember_desktop(window_class: str, app: str, desktop_id: str, name: str, path: Path | None = None) -> str:
+    """Open this app on this virtual desktop. Returns the rule's id."""
+    return update(window_class, app, desktop=(desktop_id, name), path=path)
+
+
 def forget(window_class: str, path: Path | None = None) -> int:
+    """Stop choosing a monitor for this app (its desktop stays). Returns 1 if there was one."""
+    had = any(r["wmclass"] == window_class and r["monitor"] for r in remembered(path or rules_file()))
+    if had:
+        update(window_class, monitor=None, path=path)
+    return int(had)
+
+
+def forget_desktop(window_class: str, path: Path | None = None) -> int:
+    """Stop choosing a desktop for this app (its monitor stays). Returns 1 if there was one."""
+    had = any(r["wmclass"] == window_class and r["desktop"] for r in remembered(path or rules_file()))
+    if had:
+        update(window_class, desktop=None, path=path)
+    return int(had)
+
+
+def forget_all(window_class: str, path: Path | None = None) -> int:
     """Remove our rules for this app (never anyone else's). Returns how many."""
     path = path or rules_file()
     ours = [r for r in remembered(path) if r["wmclass"] == window_class]
-    parser = read_config(path)
     for rule in ours:
-        for key in list(parser.options(rule["id"])):
-            kwrite(path, rule["id"], key, None)
-    if ours:
-        key, rules = rule_order(read_config(path))
-        write_order(path, key, [r for r in rules if r not in {o["id"] for o in ours}])
+        delete_rule(path, rule["id"])
     return len(ours)
+
+
+def virtual_desktops(kwinrc: Path | None = None) -> list[dict]:
+    """The virtual desktops, in order: [{"id", "name"}] (from kwinrc, where KWin keeps them)."""
+    parser = read_config(kwinrc or config_dir() / "kwinrc")
+    result = []
+    number = 1
+    while parser.has_option("Desktops", f"Id_{number}"):
+        ident = parser.get("Desktops", f"Id_{number}")
+        name = parser.get("Desktops", f"Name_{number}", fallback="").strip() or f"Desktop {number}"
+        if DESKTOP_ID_RE.match(ident):
+            result.append({"id": ident, "name": name})
+        number += 1
+    return result
 
 
 def desktop_name(desktop_file: str) -> str:
@@ -185,9 +272,72 @@ def kwin(path: str, interface: str, method: str, *args) -> None:
     QDBusConnection.sessionBus().send(message)
 
 
+# Rules act when an app opens; this moves the windows that are already open (a one-time KWin script)
+MOVE_SCRIPT = """// Chameleon Monitors: move one app's open windows, then this script is unloaded
+const want = %s;
+workspace.windowList().forEach(function (window) {
+    if (String(window.resourceClass) !== want.windowClass || !window.normalWindow) {
+        return;
+    }
+    if (want.monitor) {
+        const screen = workspace.screens.filter(function (s) { return s.name === want.monitor; })[0];
+        if (screen) {
+            workspace.sendClientToScreen(window, screen);
+        }
+    }
+    if (want.desktop) {
+        const desktop = workspace.desktops.filter(function (d) { return d.id === want.desktop; })[0];
+        if (desktop) {
+            window.desktops = [desktop];
+        }
+    }
+});
+"""
+
+
+def move_script(window_class: str, monitor: str | None = None, desktop: str | None = None) -> str:
+    """The one-time script's code; the values go in as JSON, so nothing in them can become code."""
+    return MOVE_SCRIPT % json.dumps({"windowClass": window_class, "monitor": monitor, "desktop": desktop})
+
+
+def move_open_windows(window_class: str, monitor: str | None = None, desktop: str | None = None) -> bool:
+    """Ask KWin to move this app's open windows now. False when KWin couldn't be asked."""
+    if not monitor and not desktop:
+        return True
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+    name = f"{SCRIPT_ID}-move-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    script = runtime / f"{name}.js"
+
+    def clean_up() -> None:
+        kwin("/Scripting", "org.kde.kwin.Scripting", "unloadScript", name)
+        script.unlink(missing_ok=True)
+
+    try:
+        script.write_text(move_script(window_class, monitor, desktop), encoding="utf-8")
+    except OSError:
+        return False
+    bus = QDBusConnection.sessionBus()
+    load = QDBusMessage.createMethodCall("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript")
+    load.setArguments([str(script), name])
+    reply = bus.call(load, QDBus.CallMode.Block, 3000)           # wait at most 3 seconds for its number
+    number = int(reply.arguments()[0]) if reply.type() == QDBusMessage.MessageType.ReplyMessage \
+        and reply.arguments() else -1
+    if number < 0:
+        script.unlink(missing_ok=True)
+        return False
+    kwin(f"/Scripting/Script{number}", "org.kde.kwin.Script", "run")
+    # KWin reads and runs the file in the background: unload it and delete the file a little later
+    QTimer.singleShot(5000, clean_up)
+    return True
+
+
 def sync_script(path: Path | None = None, reload: bool = False) -> None:
     """Give the KWin script the current choices (for its check marks), and reload KWin's rules."""
-    mirror = json.dumps({r["wmclass"]: r["monitor"] for r in remembered(path)}, sort_keys=True)
+    choices = {}
+    for rule in remembered(path):
+        choice = {"monitor": rule["monitor"], "desktop": rule["desktop"]}
+        choices[rule["wmclass"]] = {k: v for k, v in choice.items() if v}
+    mirror = json.dumps(choices, sort_keys=True)
     kwinrc = config_dir() / "kwinrc"
     if read_config(kwinrc).get(f"Script-{SCRIPT_ID}", "Remembered", fallback=None) != mirror:
         kwrite(kwinrc, f"Script-{SCRIPT_ID}", "Remembered", mirror)
@@ -217,23 +367,28 @@ class Adaptor(QDBusAbstractAdaptor):
 
     @pyqtSlot(str, str, str, str, result=str)
     def Remember(self, window_class: str, desktop_file: str, index: str, monitor: str) -> str:
+        return self._run(lambda: remember(window_class, desktop_name(desktop_file), int(index), monitor))
+
+    @pyqtSlot(str, result=str)
+    def Forget(self, window_class: str) -> str:
+        return self._run(forget, window_class)
+
+    @pyqtSlot(str, str, str, str, result=str)
+    def RememberDesktop(self, window_class: str, desktop_file: str, desktop_id: str, name: str) -> str:
+        return self._run(lambda: remember_desktop(window_class, desktop_name(desktop_file), desktop_id, name))
+
+    @pyqtSlot(str, result=str)
+    def ForgetDesktop(self, window_class: str) -> str:
+        return self._run(forget_desktop, window_class)
+
+    def _run(self, action, *args) -> str:
         self.idle.start()
         try:
-            remember(window_class, desktop_name(desktop_file), int(index), monitor)
+            action(*args)
             # the script already knows (it changed its own check marks): only KWin's rules need reloading
             sync_script(reload=False)
             return "ok"
         except (ValueError, OSError, subprocess.SubprocessError) as error:
-            return f"error: {error}"
-
-    @pyqtSlot(str, result=str)
-    def Forget(self, window_class: str) -> str:
-        self.idle.start()
-        try:
-            forget(window_class)
-            sync_script(reload=False)
-            return "ok"
-        except (OSError, subprocess.SubprocessError) as error:
             return f"error: {error}"
 
 
@@ -262,7 +417,7 @@ def run_window() -> int:
         def __init__(self) -> None:
             super().__init__()
             self.setWindowTitle(APP_NAME)
-            self.resize(620, 480)
+            self.resize(760, 480)
             central = QWidget()
             self.setCentralWidget(central)
             outer = QVBoxLayout(central)
@@ -274,9 +429,10 @@ def run_window() -> int:
             font.setBold(True)
             title.setFont(font)
             outer.addWidget(title)
-            how = QLabel("Choose a monitor right from the app's window: <b>right-click its title bar</b>, open "
-                         "<b>Extensions</b> and pick <b>Always Open on …</b> The window moves there, and the app "
-                         "opens on that monitor from then on. <b>Open on Any Monitor</b> undoes it.")
+            how = QLabel("Choose a monitor or desktop right from the app's window: <b>right-click its title bar</b>, "
+                         "open <b>Extensions</b> and pick <b>Always Open on …</b> The window moves there, and the "
+                         "app opens there from then on. <b>Open on Any Monitor</b> and <b>Open on Any Desktop</b> "
+                         "undo it.")
             how.setWordWrap(True)
             outer.addWidget(how)
             self.notice = QLabel()
@@ -325,8 +481,9 @@ def run_window() -> int:
             column.setContentsMargins(0, 0, 8, 0)
             rules = remembered()
             screens = monitors()
+            desktops = virtual_desktops()
             if not rules:
-                empty = QLabel("No apps yet. Right-click a window's title bar to choose its monitor.")
+                empty = QLabel("No apps yet. Right-click a window's title bar to choose its monitor or desktop.")
                 empty.setWordWrap(True)
                 empty.setStyleSheet("color: palette(placeholder-text);")
                 column.addWidget(empty)
@@ -335,17 +492,36 @@ def run_window() -> int:
                 text = QLabel(f"<b>{_html(rule['app'])}</b><br>"
                               f"<span style='color: gray'>{_html(rule['wmclass'])}</span>")
                 row.addWidget(text, 1)
-                choice = QComboBox()
-                choice.setToolTip("The monitor this app opens on")
+                screen_choice = QComboBox()
+                screen_choice.setToolTip("The monitor this app opens on")
+                screen_choice.addItem("Any monitor", "any")
                 for screen in screens:
-                    choice.addItem(screen["label"], screen)
-                current = next((i for i, m in enumerate(screens) if m["name"] == rule["monitor"]), -1)
-                if current < 0:                  # its monitor isn't connected now: show it, keep it
-                    choice.addItem(f"{rule['monitor']} (not connected)", None)
-                    current = choice.count() - 1
-                choice.setCurrentIndex(current)
-                choice.currentIndexChanged.connect(lambda _i, r=rule, c=choice: self.change(r, c.currentData()))
-                row.addWidget(choice)
+                    screen_choice.addItem(screen["label"], screen)
+                current = 0
+                if rule["monitor"]:
+                    current = next((i + 1 for i, m in enumerate(screens) if m["name"] == rule["monitor"]), -1)
+                    if current < 0:              # its monitor isn't connected now: show it, keep it
+                        screen_choice.addItem(f"{rule['monitor']} (not connected)", None)
+                        current = screen_choice.count() - 1
+                screen_choice.setCurrentIndex(current)
+                screen_choice.currentIndexChanged.connect(
+                    lambda _i, r=rule, c=screen_choice: self.change_monitor(r, c.currentData()))
+                row.addWidget(screen_choice)
+                desktop_choice = QComboBox()
+                desktop_choice.setToolTip("The virtual desktop this app opens on")
+                desktop_choice.addItem("Any desktop", "any")
+                for desktop in desktops:
+                    desktop_choice.addItem(desktop["name"], desktop)
+                current = 0
+                if rule["desktop"]:
+                    current = next((i + 1 for i, d in enumerate(desktops) if d["id"] == rule["desktop"]), -1)
+                    if current < 0:              # that desktop was removed: show it, keep it
+                        desktop_choice.addItem(f"{rule['desktop_name']} (removed)", None)
+                        current = desktop_choice.count() - 1
+                desktop_choice.setCurrentIndex(current)
+                desktop_choice.currentIndexChanged.connect(
+                    lambda _i, r=rule, c=desktop_choice: self.change_desktop(r, c.currentData()))
+                row.addWidget(desktop_choice)
                 remove = QPushButton("Remove")
                 remove.clicked.connect(lambda _=False, r=rule: self.remove(r))
                 row.addWidget(remove)
@@ -353,19 +529,31 @@ def run_window() -> int:
             column.addStretch(1)
             self.scroll.setWidget(holder)
 
-        def change(self, rule: dict, screen: dict | None) -> None:
-            if not screen or screen["name"] == rule["monitor"]:
+        def change_monitor(self, rule: dict, screen) -> None:
+            if screen is None:
                 return
+            monitor = None if screen == "any" else (screen["index"], screen["name"])
+            self.apply(rule, monitor=monitor)
+
+        def change_desktop(self, rule: dict, desktop) -> None:
+            if desktop is None:
+                return
+            self.apply(rule, desktop=None if desktop == "any" else (desktop["id"], desktop["name"]))
+
+        def apply(self, rule: dict, **change) -> None:
             try:
-                remember(rule["wmclass"], rule["app"], screen["index"], screen["name"])
+                update(rule["wmclass"], rule["app"], **change)
                 sync_script(reload=True)          # the menu's check marks follow
+                # and the app's open windows go there now, as they do from the window menu
+                monitor, desktop = change.get("monitor"), change.get("desktop")
+                move_open_windows(rule["wmclass"], monitor[1] if monitor else None, desktop[0] if desktop else None)
             except (ValueError, OSError, subprocess.SubprocessError) as error:
-                QMessageBox.warning(self, APP_NAME, f"Couldn't change the monitor: {error}")
+                QMessageBox.warning(self, APP_NAME, f"Couldn't save the change: {error}")
             QTimer.singleShot(0, self.load)       # not while the drop-down that sent this is in use
 
         def remove(self, rule: dict) -> None:
             try:
-                forget(rule["wmclass"])
+                forget_all(rule["wmclass"])
                 sync_script(reload=True)
             except (OSError, subprocess.SubprocessError) as error:
                 QMessageBox.warning(self, APP_NAME, f"Couldn't remove the rule: {error}")

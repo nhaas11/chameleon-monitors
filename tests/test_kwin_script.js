@@ -7,7 +7,7 @@ const assert = require("assert");
 
 const code = fs.readFileSync(path.join(__dirname, "../kwin/contents/code/main.js"), "utf8");
 
-function makeKWin(config, screens, order) {
+function makeKWin(config, screens, order, desktops) {
     const callbacks = [];
     const calls = [];
     const moved = [];
@@ -19,6 +19,7 @@ function makeKWin(config, screens, order) {
         workspace: {
             screens: screens,
             screenOrder: order,
+            desktops: desktops || [],
             sendClientToScreen: (window, screen) => moved.push([window.resourceClass, screen.name]),
             screenOrderChanged: { connect: (f) => orderListeners.push(f) },
         },
@@ -65,6 +66,39 @@ k = makeKWin({ Remembered: '{"firefox": "HDMI-A-1"}' }, [left, right], [left, ri
 assert.deepStrictEqual(k.menu(firefox).map((i) => i.checked), [false, true, undefined]);
 k = makeKWin({ Remembered: "not json" }, [left, right], [left, right]);
 assert.strictEqual(k.menu(firefox).length, 2);
+
+// Virtual desktops: "Always Open on Desktop 2" moves the window and saves the desktop's id
+const d1 = { id: "id-1", name: "Desktop 1" };
+const d2 = { id: "id-2", name: "Work" };
+const kate = { resourceClass: "kate", desktopFileName: "org.kde.kate", normalWindow: true, specialWindow: false };
+k = makeKWin({}, [left, right], [left, right], [d1, d2]);
+items = k.menu(kate);
+assert.deepStrictEqual(items.map((i) => i.text), ["Always Open on Left Monitor (DP-1)",
+    "Always Open on Right Monitor (HDMI-A-1)", "Always Open on Desktop 1", "Always Open on Work"]);
+items[3].triggered();
+assert.strictEqual(kate.desktops.length, 1);
+assert.strictEqual(kate.desktops[0], d2);
+assert.deepStrictEqual(k.calls, [["RememberDesktop", "kate", "org.kde.kate", "id-2", "Work"]]);
+// Monitor too: both are remembered, each with its own "Any" entry
+k.menu(kate)[1].triggered();
+items = k.menu(kate);
+assert.deepStrictEqual(items.map((i) => i.text), ["Always Open on Left Monitor (DP-1)",
+    "Always Open on Right Monitor (HDMI-A-1)", "Open on Any Monitor", "Always Open on Desktop 1",
+    "Always Open on Work", "Open on Any Desktop"]);
+assert.deepStrictEqual(items.map((i) => i.checked), [false, true, undefined, false, true, undefined]);
+items[5].triggered();                                          // Any Desktop: the monitor stays
+assert.deepStrictEqual(k.calls.slice(-1), [["ForgetDesktop", "kate"]]);
+assert.deepStrictEqual(k.menu(kate).map((i) => i.text).slice(-3),
+    ["Open on Any Monitor", "Always Open on Desktop 1", "Always Open on Work"]);
+
+// Saved choices from version 0.2 (objects) and 0.1 (a monitor name) both load
+k = makeKWin({ Remembered: '{"kate": {"desktop": "id-1"}, "firefox": "DP-1"}' }, [left, right], [left, right], [d1, d2]);
+assert.deepStrictEqual(k.menu(kate).map((i) => i.checked), [false, false, true, false, undefined]);
+assert.deepStrictEqual(k.menu(firefox).map((i) => i.checked), [true, false, undefined, false, false]);
+
+// One desktop: no desktop entries
+k = makeKWin({}, [left, right], [left, right], [d1]);
+assert.strictEqual(k.menu(kate).length, 2);
 
 // Not offered: one monitor, panels and other special windows, windows without a class
 k = makeKWin({}, [left], [left]);
