@@ -5,7 +5,7 @@
         "Description": "Adds \"Always Open on …\" to the window menu (Extensions), to choose which monitor and desktop an app opens on",
         "Authors": [{"Name": "Gumshoe.Tech"}],
         "License": "MIT",
-        "Version": "0.2",
+        "Version": "0.3",
         "Website": "https://github.com/nhaas11/chameleon-monitors",
         "EnabledByDefault": true
     },

@@ -21,11 +21,11 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from PyQt6.QtCore import QCoreApplication, QObject, QTimer, pyqtClassInfo, pyqtSlot
+from PyQt6.QtCore import QCoreApplication, QObject, QTimer, pyqtClassInfo, pyqtSignal, pyqtSlot
 from PyQt6.QtDBus import QDBus, QDBusAbstractAdaptor, QDBusConnection, QDBusMessage
 
 APP_NAME = "Chameleon Monitors"
-VERSION = "0.2"
+VERSION = "0.3"
 SCRIPT_ID = "chameleon-monitors"
 DBUS_NAME = "tech.gumshoe.ChameleonMonitors"
 MARK = " (Chameleon Monitors)"
@@ -232,6 +232,89 @@ def desktop_name(desktop_file: str) -> str:
     return ""
 
 
+STEAM_GAME_RE = re.compile(r"^steam_app_(\d{1,12})$")
+VDF_VALUE_RE = re.compile(r'^\s*"(?P<key>[^"]*)"\s+"(?P<value>(?:[^"\\]|\\.)*)"\s*$')
+
+
+def steam_libraries(home: Path | None = None) -> list[Path]:
+    """Steam's steamapps folders: the main one and any other libraries listed in libraryfolders.vdf."""
+    home = home or Path.home()
+    roots = [home / ".local/share/Steam", home / ".steam/steam",
+             home / ".var/app/com.valvesoftware.Steam/.local/share/Steam"]
+    found = []
+    for root in roots:
+        steamapps = root / "steamapps"
+        candidates = [steamapps]
+        try:
+            for line in (steamapps / "libraryfolders.vdf").read_text(encoding="utf-8", errors="replace").splitlines():
+                match = VDF_VALUE_RE.match(line)
+                if match and match["key"] == "path":
+                    candidates.append(Path(match["value"].replace("\\\\", "\\")) / "steamapps")
+        except OSError:
+            pass
+        for folder in candidates:
+            try:
+                resolved = folder.resolve()
+            except OSError:
+                continue
+            if resolved not in found and folder.is_dir():
+                found.append(resolved)
+    return found
+
+
+def steam_game_name(window_class: str, home: Path | None = None) -> str:
+    """A Steam game's name from its window class: steam_app_8800 -> "Sid Meier's Civilization IV: Beyond the Sword"."""
+    match = STEAM_GAME_RE.match(window_class or "")
+    if not match:
+        return ""
+    for steamapps in steam_libraries(home):
+        try:
+            text = (steamapps / f"appmanifest_{match[1]}.acf").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            found = VDF_VALUE_RE.match(line)
+            if found and found["key"] == "name":
+                return found["value"].replace('\\"', '"').strip()
+    return ""
+
+
+def known_name(window_class: str, desktop_file: str = "") -> str:
+    """The app's menu name or Steam game name; "" if neither is known (then a rule keeps the name it has)."""
+    return desktop_name(desktop_file) or steam_game_name(window_class)
+
+
+def app_name(window_class: str, desktop_file: str = "", caption: str = "") -> str:
+    """What to call an app: its menu name, a Steam game's name, its window title, or else its window class."""
+    name = known_name(window_class, desktop_file) or caption or window_class
+    return " ".join(name.split())[:80]
+
+
+def parse_open_windows(text: str, skip: tuple[str, ...] = (SCRIPT_ID,)) -> list[dict]:
+    """KWin's list of open windows (JSON from the one-time script) -> one entry per app, sorted by name:
+    [{"wmclass", "app", "named", "monitor", "desktop"}] ("named": the app's real name is known, not just a window
+    title; "monitor"/"desktop": where its first window is now)."""
+    try:
+        windows = json.loads(text)
+    except ValueError:
+        return []
+    apps = {}
+    for window in windows if isinstance(windows, list) else []:
+        if not isinstance(window, dict):
+            continue
+        window_class = window.get("windowClass")
+        if not isinstance(window_class, str) or not valid_class(window_class) or window_class in skip or window_class in apps:
+            continue
+        desktops = window.get("desktops") if isinstance(window.get("desktops"), list) else []
+        apps[window_class] = {"wmclass": window_class,
+                              "app": app_name(window_class, str(window.get("desktopFile") or ""),
+                                              str(window.get("caption") or "")),
+                              "named": bool(known_name(window_class, str(window.get("desktopFile") or ""))),
+                              "monitor": str(window.get("monitor") or "") or None,
+                              "desktop": str(desktops[0]) if len(desktops) == 1 else None}
+    return sorted(apps.values(), key=lambda a: a["app"].casefold())
+
+
 def parse_monitors(text: str) -> list[dict]:
     """kscreen-doctor -j -> [{"name", "index", "label"}] in priority order; index is what window rules use."""
     try:
@@ -304,8 +387,41 @@ def move_open_windows(window_class: str, monitor: str | None = None, desktop: st
     """Ask KWin to move this app's open windows now. False when KWin couldn't be asked."""
     if not monitor and not desktop:
         return True
+    return run_once("move", move_script(window_class, monitor, desktop))
+
+
+# The open windows, for "Add an Open App": the script sends KWin's list back to the window over D-Bus
+LIST_SCRIPT = """// Chameleon Monitors: send the list of open windows back to the Chameleon Monitors window, once
+const reply = %s;
+const found = [];
+workspace.windowList().forEach(function (window) {
+    if (!window.normalWindow || window.specialWindow || window.skipTaskbar || !window.resourceClass) {
+        return;
+    }
+    found.push({
+        windowClass: String(window.resourceClass),
+        desktopFile: String(window.desktopFileName || ""),
+        caption: String(window.caption || ""),
+        monitor: window.output ? String(window.output.name) : "",
+        desktops: (window.desktops || []).map(function (d) { return String(d.id); })
+    });
+});
+callDBus(reply.service, reply.path, reply.iface, "OpenWindows", JSON.stringify(found));
+"""
+WINDOW_PATH = "/Window"
+WINDOW_IFACE = DBUS_NAME + ".Window"
+
+
+def list_script(service: str) -> str:
+    """The list script's code, answering to this D-Bus connection (values go in as JSON, never as code)."""
+    return LIST_SCRIPT % json.dumps({"service": service, "path": WINDOW_PATH, "iface": WINDOW_IFACE})
+
+
+def run_once(kind: str, code: str) -> bool:
+    """Run a one-time KWin script; it's unloaded and its file deleted a few seconds later. False if KWin
+    couldn't be asked."""
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
-    name = f"{SCRIPT_ID}-move-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    name = f"{SCRIPT_ID}-{kind}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     script = runtime / f"{name}.js"
 
     def clean_up() -> None:
@@ -313,7 +429,7 @@ def move_open_windows(window_class: str, monitor: str | None = None, desktop: st
         script.unlink(missing_ok=True)
 
     try:
-        script.write_text(move_script(window_class, monitor, desktop), encoding="utf-8")
+        script.write_text(code, encoding="utf-8")
     except OSError:
         return False
     bus = QDBusConnection.sessionBus()
@@ -322,10 +438,13 @@ def move_open_windows(window_class: str, monitor: str | None = None, desktop: st
     reply = bus.call(load, QDBus.CallMode.Block, 3000)           # wait at most 3 seconds for its number
     number = int(reply.arguments()[0]) if reply.type() == QDBusMessage.MessageType.ReplyMessage \
         and reply.arguments() else -1
-    if number < 0:
+    if number < 0:                                               # not loaded (or KWin didn't answer)
         script.unlink(missing_ok=True)
         return False
-    kwin(f"/Scripting/Script{number}", "org.kde.kwin.Script", "run")
+    # Not /Scripting/Script<number>.run: KWin numbers scripts by how many are loaded, so the number can be
+    # one an already running script has, and then this one never runs. start() runs every loaded script
+    # that isn't running yet (the others are left as they are).
+    kwin("/Scripting", "org.kde.kwin.Scripting", "start")
     # KWin reads and runs the file in the background: unload it and delete the file a little later
     QTimer.singleShot(5000, clean_up)
     return True
@@ -367,7 +486,7 @@ class Adaptor(QDBusAbstractAdaptor):
 
     @pyqtSlot(str, str, str, str, result=str)
     def Remember(self, window_class: str, desktop_file: str, index: str, monitor: str) -> str:
-        return self._run(lambda: remember(window_class, desktop_name(desktop_file), int(index), monitor))
+        return self._run(lambda: remember(window_class, known_name(window_class, desktop_file), int(index), monitor))
 
     @pyqtSlot(str, result=str)
     def Forget(self, window_class: str) -> str:
@@ -375,7 +494,7 @@ class Adaptor(QDBusAbstractAdaptor):
 
     @pyqtSlot(str, str, str, str, result=str)
     def RememberDesktop(self, window_class: str, desktop_file: str, desktop_id: str, name: str) -> str:
-        return self._run(lambda: remember_desktop(window_class, desktop_name(desktop_file), desktop_id, name))
+        return self._run(lambda: remember_desktop(window_class, known_name(window_class, desktop_file), desktop_id, name))
 
     @pyqtSlot(str, result=str)
     def ForgetDesktop(self, window_class: str) -> str:
@@ -390,6 +509,23 @@ class Adaptor(QDBusAbstractAdaptor):
             return "ok"
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             return f"error: {error}"
+
+
+class OpenWindowsInbox(QObject):
+    """Where the window receives KWin's list of open windows."""
+    received = pyqtSignal(str)
+
+
+@pyqtClassInfo("D-Bus Interface", WINDOW_IFACE)
+class WindowAdaptor(QDBusAbstractAdaptor):
+    def __init__(self, inbox: OpenWindowsInbox) -> None:
+        super().__init__(inbox)
+        self.inbox = inbox
+
+    @pyqtSlot(str)
+    def OpenWindows(self, text: str) -> None:
+        if len(text) <= 1_000_000:
+            self.inbox.received.emit(text)
 
 
 def run_service() -> int:
@@ -410,8 +546,106 @@ def run_service() -> int:
 def run_window() -> int:
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QIcon
-    from PyQt6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+    from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
+                                 QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
                                  QPushButton, QScrollArea, QVBoxLayout, QWidget)
+
+    def monitor_combo(screens: list[dict], current: str | None) -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("Any monitor", "any")
+        for screen in screens:
+            combo.addItem(screen["label"], screen)
+        index = next((i + 1 for i, m in enumerate(screens) if current and m["name"] == current), 0)
+        combo.setCurrentIndex(index)
+        return combo
+
+    def desktop_combo(desktops: list[dict], current: str | None) -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("Any desktop", "any")
+        for desktop in desktops:
+            combo.addItem(desktop["name"], desktop)
+        index = next((i + 1 for i, d in enumerate(desktops) if current and d["id"] == current), 0)
+        combo.setCurrentIndex(index)
+        return combo
+
+    class AddDialog(QDialog):
+        """Add an Open App: pick one of the open apps (full-screen games too) and where it should open."""
+
+        def __init__(self, parent: QWidget, inbox: OpenWindowsInbox) -> None:
+            super().__init__(parent)
+            self.setWindowTitle("Add an Open App")
+            self.resize(560, 460)
+            self.screens = monitors()
+            self.desktops = virtual_desktops()
+            self.rules = {r["wmclass"]: r for r in remembered()}
+            layout = QVBoxLayout(self)
+            self.status = QLabel("Asking KWin for the open windows…")
+            self.status.setWordWrap(True)
+            layout.addWidget(self.status)
+            self.apps = QListWidget()
+            self.apps.currentItemChanged.connect(self.picked)
+            layout.addWidget(self.apps, 1)
+            form = QFormLayout()
+            self.monitor = monitor_combo(self.screens, None)
+            self.desktop = desktop_combo(self.desktops, None)
+            self.monitor.currentIndexChanged.connect(self.allow_save)
+            self.desktop.currentIndexChanged.connect(self.allow_save)
+            form.addRow("Open on monitor:", self.monitor)
+            form.addRow("Open on desktop:", self.desktop)
+            layout.addLayout(form)
+            note = QLabel("The app's open windows move there now, and it opens there from then on.")
+            note.setWordWrap(True)
+            note.setStyleSheet("color: palette(placeholder-text);")
+            layout.addWidget(note)
+            self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
+                                            QDialogButtonBox.StandardButton.Cancel)
+            self.buttons.accepted.connect(self.accept)
+            self.buttons.rejected.connect(self.reject)
+            layout.addWidget(self.buttons)
+            self.allow_save()
+            inbox.received.connect(self.fill)
+            self.timeout = QTimer(self, singleShot=True, interval=4000)
+            self.timeout.timeout.connect(lambda: self.status.setText(
+                "KWin didn't send the list of open windows. Try again, or choose from the app's window menu."))
+            service = QDBusConnection.sessionBus().baseService()
+            if service and run_once("list", list_script(service)):
+                self.timeout.start()
+            else:
+                self.status.setText("Couldn't ask KWin for the open windows.")
+
+        def fill(self, text: str) -> None:
+            if not self.timeout.isActive():
+                return                          # an answer to an earlier dialog, or too late
+            self.timeout.stop()
+            apps = parse_open_windows(text)
+            self.apps.clear()
+            for found in apps:
+                rule = self.rules.get(found["wmclass"])
+                item = QListWidgetItem(found["app"] + ("   (remembered)" if rule else ""))
+                item.setToolTip(found["wmclass"])
+                item.setData(Qt.ItemDataRole.UserRole, found)
+                self.apps.addItem(item)
+            self.status.setText("Pick an app:" if apps else "No open app windows were found.")
+
+        def picked(self, item) -> None:
+            found = item.data(Qt.ItemDataRole.UserRole) if item else None
+            rule = self.rules.get(found["wmclass"]) if found else None
+            for combo, key, items, field in ((self.monitor, "monitor", self.screens, "name"),
+                                             (self.desktop, "desktop", self.desktops, "id")):
+                wanted = rule[key] if rule else None
+                combo.setCurrentIndex(next((i + 1 for i, x in enumerate(items) if wanted and x[field] == wanted), 0))
+            self.allow_save()
+
+        def allow_save(self) -> None:
+            chosen = self.monitor.currentData() != "any" or self.desktop.currentData() != "any"
+            self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(
+                self.apps.currentItem() is not None and chosen)
+
+        def choice(self) -> tuple[dict, tuple | None, tuple | None]:
+            found = self.apps.currentItem().data(Qt.ItemDataRole.UserRole)
+            screen, desktop = self.monitor.currentData(), self.desktop.currentData()
+            monitor = None if screen == "any" else (screen["index"], screen["name"])
+            return found, monitor, None if desktop == "any" else (desktop["id"], desktop["name"])
 
     class Window(QMainWindow):
         def __init__(self) -> None:
@@ -432,7 +666,8 @@ def run_window() -> int:
             how = QLabel("Choose a monitor or desktop right from the app's window: <b>right-click its title bar</b>, "
                          "open <b>Extensions</b> and pick <b>Always Open on …</b> The window moves there, and the "
                          "app opens there from then on. <b>Open on Any Monitor</b> and <b>Open on Any Desktop</b> "
-                         "undo it.")
+                         "undo it. For full-screen games and other windows without a title bar, use <b>Add an Open "
+                         "App…</b> below.")
             how.setWordWrap(True)
             outer.addWidget(how)
             self.notice = QLabel()
@@ -447,8 +682,13 @@ def run_window() -> int:
             box.setStyleSheet("#AppsBox { border: 2px solid palette(mid); border-radius: 10px; }")
             box_layout = QVBoxLayout(box)
             box_layout.setContentsMargins(12, 10, 4, 10)
-            heading = QLabel("<b>Remembered apps</b>")
-            box_layout.addWidget(heading)
+            heading_row = QHBoxLayout()
+            heading_row.addWidget(QLabel("<b>Remembered apps</b>"), 1)
+            add = QPushButton("Add an Open App…")
+            add.setToolTip("Choose from the apps that are open now, full-screen games too")
+            add.clicked.connect(self.add_open_app)
+            heading_row.addWidget(add)
+            box_layout.addLayout(heading_row)
             self.scroll = QScrollArea()
             self.scroll.setWidgetResizable(True)
             self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -468,7 +708,20 @@ def run_window() -> int:
             footer = QLabel(f"{APP_NAME} {VERSION} · part of Chameleon Tweaks")
             footer.setStyleSheet("color: palette(placeholder-text); font-size: small;")
             outer.addWidget(footer)
+            self.inbox = OpenWindowsInbox(self)
+            WindowAdaptor(self.inbox)
+            QDBusConnection.sessionBus().registerObject(WINDOW_PATH, self.inbox)
             self.load()
+
+        def add_open_app(self) -> None:
+            dialog = AddDialog(self, self.inbox)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            found, monitor, desktop = dialog.choice()
+            # a window title only names a new rule; a remembered app keeps its name unless its real one is known
+            known = found["named"] or not any(r["wmclass"] == found["wmclass"] for r in remembered())
+            self.apply({"wmclass": found["wmclass"], "app": found["app"] if known else ""},
+                       monitor=monitor, desktop=desktop)
 
         def load(self) -> None:
             enabled = script_enabled()
@@ -483,7 +736,8 @@ def run_window() -> int:
             screens = monitors()
             desktops = virtual_desktops()
             if not rules:
-                empty = QLabel("No apps yet. Right-click a window's title bar to choose its monitor or desktop.")
+                empty = QLabel("No apps yet. Right-click a window's title bar to choose its monitor or desktop, "
+                               "or click Add an Open App…")
                 empty.setWordWrap(True)
                 empty.setStyleSheet("color: palette(placeholder-text);")
                 column.addWidget(empty)

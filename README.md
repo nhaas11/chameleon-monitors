@@ -22,7 +22,15 @@ The rule only chooses where the app opens: you can still move its windows anywhe
 to keep pointing at the same monitors. Removing Chameleon Monitors leaves the rules working.
 
 Open **Chameleon Monitors** from the application menu to see the remembered apps, change their
-monitor or desktop with the drop-downs, or remove them.
+monitor or desktop with the drop-downs (open windows move right away), or remove them.
+
+**Full-screen games** and other windows without a title bar: click **Add an Open App…** in the
+Chameleon Monitors window, pick the app from the list of open apps, and choose its monitor and/or
+desktop. Steam games are listed by their real names.
+
+Note for Steam/Proton games: in full-screen mode, Wine always puts the game on your **primary**
+monitor, whatever the rule says. If a game keeps coming back to the primary monitor, run it in a
+window (then the rule works), or make the other monitor primary in System Settings › Display.
 
 ## Install
 
@@ -42,7 +50,8 @@ after you log out and back in, or right away if you open Chameleon Monitors once
 - `chameleon_monitors.py --service` is that helper, started by D-Bus when needed (it quits after
   30 seconds). It writes the rule to `~/.config/kwinrulesrc` with `kwriteconfig6`, so your other
   rules stay exactly as they are, and tells KWin to reload its rules.
-- `chameleon_monitors.py` without arguments is the window.
+- `chameleon_monitors.py` without arguments is the window. For **Add an Open App…** it runs a one-time
+  KWin script that sends the list of open windows back to the window over D-Bus.
 
 Tests: `python3 -m unittest discover tests` and `node tests/test_kwin_script.js`.
 

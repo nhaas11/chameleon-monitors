@@ -162,6 +162,67 @@ console.log(JSON.stringify(moved));
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(_json.loads(out.stdout), ["obs>HDMI-A-1", "obs>d2", nasty + ">d2"])
 
+    def test_steam_game_name(self):
+        home = Path(self.tmp.name, "home")
+        main = home / ".local/share/Steam/steamapps"
+        main.mkdir(parents=True)
+        other = Path(self.tmp.name, "games/steamapps")
+        other.mkdir(parents=True)
+        (main / "libraryfolders.vdf").write_text(f'"libraryfolders"\n{{\n\t"1"\n\t{{\n\t\t"path"\t\t"{other.parent}"\n\t}}\n}}\n')
+        (main / "appmanifest_8800.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"8800"\n\t"name"\t\t"Sid Meier\'s Civilization IV: Beyond the Sword"\n}\n')
+        (other / "appmanifest_42.acf").write_text('"AppState"\n{\n\t"name"\t\t"A \\"Quoted\\" Game"\n}\n')
+        self.assertEqual(cm.steam_game_name("steam_app_8800", home), "Sid Meier's Civilization IV: Beyond the Sword")
+        self.assertEqual(cm.steam_game_name("steam_app_42", home), 'A "Quoted" Game')      # another library
+        self.assertEqual(cm.steam_game_name("steam_app_7", home), "")
+        self.assertEqual(cm.steam_game_name("steam_app_../x", home), "")
+        self.assertEqual(cm.steam_game_name("firefox", home), "")
+
+    def test_parse_open_windows(self):
+        import json
+        text = json.dumps([
+            {"windowClass": "steam_app_1", "desktopFile": "", "caption": "Civ IV:\nBeyond", "monitor": "HDMI-A-1",
+             "desktops": ["d2"]},
+            {"windowClass": "firefox", "desktopFile": "", "caption": "Some page", "monitor": "DP-1",
+             "desktops": ["d1", "d2"]},
+            {"windowClass": "firefox", "caption": "A second window"},      # one entry per app
+            {"windowClass": "chameleon-monitors", "caption": "Chameleon Monitors"},    # not itself
+            {"windowClass": "bad]class"}, {"windowClass": ""}, "junk", {"windowClass": 5}])
+        found = cm.parse_open_windows(text)
+        self.assertEqual([(a["app"], a["wmclass"], a["named"], a["monitor"], a["desktop"]) for a in found],
+                         [("Civ IV: Beyond", "steam_app_1", False, "HDMI-A-1", "d2"),
+                          ("Some page", "firefox", False, "DP-1", None)])
+        self.assertEqual(cm.parse_open_windows("not json"), [])
+        self.assertEqual(cm.parse_open_windows('{"a": 1}'), [])
+
+    def test_list_script(self):
+        """The list script sends KWin's windows back to the given D-Bus name; the name can't turn into code."""
+        import json as _json
+        import shutil
+        import subprocess
+        if not shutil.which("node"):
+            self.skipTest("node isn't installed")
+        harness = """
+const sent = [];
+function callDBus() { sent.push(Array.prototype.slice.call(arguments)); }
+const d1 = {id: "d1"};
+const windows = [
+  {resourceClass: "steam_app_8800", desktopFileName: "", caption: "Civ IV", normalWindow: true, specialWindow: false,
+   output: {name: "HDMI-A-1"}, desktops: [d1]},
+  {resourceClass: "plasmashell", normalWindow: false, desktops: []},
+  {resourceClass: "helper", normalWindow: true, skipTaskbar: true, desktops: []}];
+const workspace = {windowList: () => windows};
+%s
+console.log(JSON.stringify(sent));
+"""
+        nasty = ':1.5"); sent.push("INJECTED"); ("'
+        out = subprocess.run(["node", "-e", harness % cm.list_script(nasty)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        sent = _json.loads(out.stdout)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][:4], [nasty, "/Window", "tech.gumshoe.ChameleonMonitors.Window", "OpenWindows"])
+        self.assertEqual(cm.parse_open_windows(sent[0][4])[0]["monitor"], "HDMI-A-1")
+
     def test_virtual_desktops(self):
         self.assertEqual(cm.virtual_desktops(), [{"id": DESK1, "name": "Desktop 1"}, {"id": DESK2, "name": "Work"}])
 
