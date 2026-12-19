@@ -260,5 +260,31 @@ console.log(JSON.stringify(sent));
                     os.environ["XDG_DATA_HOME"] = old
 
 
+class WindowMenuTests(unittest.TestCase):
+    """The Monitor and Desktop menus the window shows for each app."""
+    screens = [{"name": "DP-1", "index": 0, "label": "Left Monitor (DP-1)", "place": 0},
+               {"name": "HDMI-A-1", "index": 1, "label": "Right Monitor (HDMI-A-1)", "place": 1}]
+    desktops = [{"id": "aaa", "name": "Desktop 1"}, {"id": "bbb", "name": "Work"}]
+
+    def test_monitor_menu(self):
+        options, index = cm.monitor_options(self.screens, "HDMI-A-1")
+        self.assertEqual([o["value"] for o in options], ["any", "DP-1", "HDMI-A-1"])
+        self.assertEqual(index, 2)
+        self.assertEqual(cm.monitor_options(self.screens, None)[1], 0)
+
+    def test_disconnected_monitor_is_kept(self):
+        options, index = cm.monitor_options(self.screens, "DP-3")
+        self.assertEqual(options[index], {"text": "DP-3 (not connected)", "value": ""})
+
+    def test_desktop_menu(self):
+        options, index = cm.desktop_options(self.desktops, "bbb", "Work")
+        self.assertEqual((options[index]["text"], options[index]["value"]), ("Work", "bbb"))
+        options, index = cm.desktop_options(self.desktops, "zzz", "Old")
+        self.assertEqual(options[index], {"text": "Old (removed)", "value": ""})
+
+    def test_qml_file_is_shipped(self):
+        self.assertTrue(cm.qml_file().is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,11 +21,11 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from PyQt6.QtCore import QCoreApplication, QObject, QTimer, pyqtClassInfo, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QCoreApplication, QObject, QTimer, pyqtClassInfo, pyqtProperty, pyqtSignal, pyqtSlot
 from PyQt6.QtDBus import QDBus, QDBusAbstractAdaptor, QDBusConnection, QDBusMessage
 
 APP_NAME = "Chameleon Monitors"
-VERSION = "0.3"
+VERSION = "0.4"
 SCRIPT_ID = "chameleon-monitors"
 DBUS_NAME = "tech.gumshoe.ChameleonMonitors"
 MARK = " (Chameleon Monitors)"
@@ -543,288 +543,185 @@ def run_service() -> int:
 
 
 # ----- the window -----
+def monitor_options(screens: list[dict], current: str | None) -> tuple[list[dict], int]:
+    """The Monitor menu for one app: [{"text", "value"}] and the chosen entry. value: a monitor's name, "any",
+    or "" for a monitor that isn't connected now (shown so the choice isn't lost)."""
+    options = [{"text": "Any monitor", "value": "any"}] + [{"text": m["label"], "value": m["name"]} for m in screens]
+    if not current:
+        return options, 0
+    index = next((i + 1 for i, m in enumerate(screens) if m["name"] == current), -1)
+    if index < 0:
+        options.append({"text": f"{current} (not connected)", "value": ""})
+        index = len(options) - 1
+    return options, index
+
+
+def desktop_options(desktops: list[dict], current: str | None, current_name: str | None) -> tuple[list[dict], int]:
+    """The Desktop menu for one app, like monitor_options (value: a desktop's id, "any" or "")."""
+    options = [{"text": "Any desktop", "value": "any"}] + [{"text": d["name"], "value": d["id"]} for d in desktops]
+    if not current:
+        return options, 0
+    index = next((i + 1 for i, d in enumerate(desktops) if d["id"] == current), -1)
+    if index < 0:
+        options.append({"text": f"{current_name or current} (removed)", "value": ""})
+        index = len(options) - 1
+    return options, index
+
+
+class Backend(QObject):
+    """What the QML window (qml/Main.qml, Kirigami and Kirigami Addons) shows and does."""
+
+    changed = pyqtSignal()
+    # text, kind (positive, error, information)
+    message = pyqtSignal(str, str)
+    # KWin's open apps for "Add an Open App": [{"wmclass", "app", "named", "remembered"}], or "" + a reason
+    openApps = pyqtSignal("QVariantList", str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._rules: list[dict] = []
+        self._enabled = True
+        self._monitor_choices: list[dict] = []
+        self._desktop_choices: list[dict] = []
+        self.inbox = OpenWindowsInbox(self)
+        WindowAdaptor(self.inbox)
+        QDBusConnection.sessionBus().registerObject(WINDOW_PATH, self.inbox)
+        self.inbox.received.connect(self._received)
+        self.wait = QTimer(self, singleShot=True, interval=4000)
+        self.wait.timeout.connect(lambda: self.openApps.emit(
+            [], "KWin didn't send the list of open windows. Try again, or choose from the app's window menu."))
+        self.reload()
+
+    @pyqtProperty("QVariantList", notify=changed)
+    def rules(self) -> list:
+        return self._rules
+
+    @pyqtProperty(bool, notify=changed)
+    def scriptEnabled(self) -> bool:
+        return self._enabled
+
+    @pyqtProperty("QVariantList", notify=changed)
+    def monitorChoices(self) -> list:
+        return self._monitor_choices
+
+    @pyqtProperty("QVariantList", notify=changed)
+    def desktopChoices(self) -> list:
+        return self._desktop_choices
+
+    @pyqtProperty(str, constant=True)
+    def appName(self) -> str:
+        return APP_NAME
+
+    @pyqtProperty(str, constant=True)
+    def version(self) -> str:
+        return VERSION
+
+    @pyqtSlot()
+    def reload(self) -> None:
+        screens, desktops = monitors(), virtual_desktops()
+        rows = []
+        for rule in remembered():
+            m_options, m_index = monitor_options(screens, rule["monitor"])
+            d_options, d_index = desktop_options(desktops, rule["desktop"], rule["desktop_name"])
+            rows.append({"wmclass": rule["wmclass"], "app": rule["app"], "monitorOptions": m_options,
+                         "monitorIndex": m_index, "desktopOptions": d_options, "desktopIndex": d_index})
+        enabled = script_enabled()
+        choices = (monitor_options(screens, None)[0], desktop_options(desktops, None, None)[0])
+        if rows != self._rules or enabled != self._enabled or choices != (self._monitor_choices, self._desktop_choices):
+            self._rules, self._enabled = rows, enabled
+            self._monitor_choices, self._desktop_choices = choices
+            self.changed.emit()
+
+    def _apply(self, window_class: str, app: str, **change) -> None:
+        try:
+            update(window_class, app, **change)
+            sync_script(reload=True)          # the window menu's check marks follow
+            # the app's open windows go there now, as they do from the window menu
+            monitor, desktop = change.get("monitor"), change.get("desktop")
+            move_open_windows(window_class, monitor[1] if monitor else None, desktop[0] if desktop else None)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            self.message.emit(f"Couldn't save the change: {error}", "error")
+        QTimer.singleShot(0, self.reload)     # not while the menu that sent this is still closing
+
+    def _monitor(self, value: str):
+        screen = next((m for m in monitors() if m["name"] == value), None)
+        return KEEP if not value or (value != "any" and not screen) else \
+            None if value == "any" else (screen["index"], screen["name"])
+
+    def _desktop(self, value: str):
+        desktop = next((d for d in virtual_desktops() if d["id"] == value), None)
+        return KEEP if not value or (value != "any" and not desktop) else \
+            None if value == "any" else (desktop["id"], desktop["name"])
+
+    @pyqtSlot(str, str)
+    def setMonitor(self, window_class: str, value: str) -> None:
+        monitor = self._monitor(value)
+        if monitor is not KEEP:
+            self._apply(window_class, "", monitor=monitor)
+
+    @pyqtSlot(str, str)
+    def setDesktop(self, window_class: str, value: str) -> None:
+        desktop = self._desktop(value)
+        if desktop is not KEEP:
+            self._apply(window_class, "", desktop=desktop)
+
+    @pyqtSlot(str)
+    def remove(self, window_class: str) -> None:
+        try:
+            forget_all(window_class)
+            sync_script(reload=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.message.emit(f"Couldn't remove the rule: {error}", "error")
+        self.reload()
+
+    @pyqtSlot()
+    def turnOn(self) -> None:
+        try:
+            enable_script()
+        except (OSError, subprocess.SubprocessError) as error:
+            self.message.emit(f"Couldn't turn it on: {error}", "error")
+        self.reload()
+
+    @pyqtSlot()
+    def openWindowRules(self) -> None:
+        subprocess.Popen(["systemsettings", "kcm_kwinrules"])
+
+    @pyqtSlot()
+    def askForOpenApps(self) -> None:
+        """Ask KWin for the open windows; the answer comes as openApps."""
+        service = QDBusConnection.sessionBus().baseService()
+        if service and run_once("list", list_script(service)):
+            self.wait.start()
+        else:
+            self.openApps.emit([], "Couldn't ask KWin for the open windows.")
+
+    def _received(self, text: str) -> None:
+        if not self.wait.isActive():
+            return                            # an answer to an earlier request, or too late
+        self.wait.stop()
+        ours = {r["wmclass"] for r in remembered()}
+        apps = [dict(found, remembered=found["wmclass"] in ours) for found in parse_open_windows(text)]
+        self.openApps.emit(apps, "" if apps else "No open app windows were found.")
+
+    @pyqtSlot(str, str, bool, str, str)
+    def addApp(self, window_class: str, app: str, named: bool, monitor_value: str, desktop_value: str) -> None:
+        monitor, desktop = self._monitor(monitor_value), self._desktop(desktop_value)
+        change = {k: v for k, v in (("monitor", monitor), ("desktop", desktop)) if v is not KEEP}
+        if not any(v is not None for v in change.values()):
+            return
+        # a window title only names a new rule; a remembered app keeps its name unless its real one is known
+        known = named or not any(r["wmclass"] == window_class for r in remembered())
+        self._apply(window_class, app if known else "", **change)
+        self.message.emit(f"{app} will open there from now on.", "positive")
+
+
 def run_window() -> int:
-    from PyQt6.QtCore import Qt
+    from PyQt6.QtCore import QUrl
     from PyQt6.QtGui import QIcon
-    from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
-                                 QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                                 QPushButton, QScrollArea, QVBoxLayout, QWidget)
+    from PyQt6.QtQml import QQmlApplicationEngine
+    from PyQt6.QtWidgets import QApplication
 
-    def monitor_combo(screens: list[dict], current: str | None) -> QComboBox:
-        combo = QComboBox()
-        combo.addItem("Any monitor", "any")
-        for screen in screens:
-            combo.addItem(screen["label"], screen)
-        index = next((i + 1 for i, m in enumerate(screens) if current and m["name"] == current), 0)
-        combo.setCurrentIndex(index)
-        return combo
-
-    def desktop_combo(desktops: list[dict], current: str | None) -> QComboBox:
-        combo = QComboBox()
-        combo.addItem("Any desktop", "any")
-        for desktop in desktops:
-            combo.addItem(desktop["name"], desktop)
-        index = next((i + 1 for i, d in enumerate(desktops) if current and d["id"] == current), 0)
-        combo.setCurrentIndex(index)
-        return combo
-
-    class AddDialog(QDialog):
-        """Add an Open App: pick one of the open apps (full-screen games too) and where it should open."""
-
-        def __init__(self, parent: QWidget, inbox: OpenWindowsInbox) -> None:
-            super().__init__(parent)
-            self.setWindowTitle("Add an Open App")
-            self.resize(560, 460)
-            self.screens = monitors()
-            self.desktops = virtual_desktops()
-            self.rules = {r["wmclass"]: r for r in remembered()}
-            layout = QVBoxLayout(self)
-            self.status = QLabel("Asking KWin for the open windows…")
-            self.status.setWordWrap(True)
-            layout.addWidget(self.status)
-            self.apps = QListWidget()
-            self.apps.currentItemChanged.connect(self.picked)
-            layout.addWidget(self.apps, 1)
-            form = QFormLayout()
-            self.monitor = monitor_combo(self.screens, None)
-            self.desktop = desktop_combo(self.desktops, None)
-            self.monitor.currentIndexChanged.connect(self.allow_save)
-            self.desktop.currentIndexChanged.connect(self.allow_save)
-            form.addRow("Open on monitor:", self.monitor)
-            form.addRow("Open on desktop:", self.desktop)
-            layout.addLayout(form)
-            note = QLabel("The app's open windows move there now, and it opens there from then on.")
-            note.setWordWrap(True)
-            note.setStyleSheet("color: palette(placeholder-text);")
-            layout.addWidget(note)
-            self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
-                                            QDialogButtonBox.StandardButton.Cancel)
-            self.buttons.accepted.connect(self.accept)
-            self.buttons.rejected.connect(self.reject)
-            layout.addWidget(self.buttons)
-            self.allow_save()
-            inbox.received.connect(self.fill)
-            self.timeout = QTimer(self, singleShot=True, interval=4000)
-            self.timeout.timeout.connect(lambda: self.status.setText(
-                "KWin didn't send the list of open windows. Try again, or choose from the app's window menu."))
-            service = QDBusConnection.sessionBus().baseService()
-            if service and run_once("list", list_script(service)):
-                self.timeout.start()
-            else:
-                self.status.setText("Couldn't ask KWin for the open windows.")
-
-        def fill(self, text: str) -> None:
-            if not self.timeout.isActive():
-                return                          # an answer to an earlier dialog, or too late
-            self.timeout.stop()
-            apps = parse_open_windows(text)
-            self.apps.clear()
-            for found in apps:
-                rule = self.rules.get(found["wmclass"])
-                item = QListWidgetItem(found["app"] + ("   (remembered)" if rule else ""))
-                item.setToolTip(found["wmclass"])
-                item.setData(Qt.ItemDataRole.UserRole, found)
-                self.apps.addItem(item)
-            self.status.setText("Pick an app:" if apps else "No open app windows were found.")
-
-        def picked(self, item) -> None:
-            found = item.data(Qt.ItemDataRole.UserRole) if item else None
-            rule = self.rules.get(found["wmclass"]) if found else None
-            for combo, key, items, field in ((self.monitor, "monitor", self.screens, "name"),
-                                             (self.desktop, "desktop", self.desktops, "id")):
-                wanted = rule[key] if rule else None
-                combo.setCurrentIndex(next((i + 1 for i, x in enumerate(items) if wanted and x[field] == wanted), 0))
-            self.allow_save()
-
-        def allow_save(self) -> None:
-            chosen = self.monitor.currentData() != "any" or self.desktop.currentData() != "any"
-            self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(
-                self.apps.currentItem() is not None and chosen)
-
-        def choice(self) -> tuple[dict, tuple | None, tuple | None]:
-            found = self.apps.currentItem().data(Qt.ItemDataRole.UserRole)
-            screen, desktop = self.monitor.currentData(), self.desktop.currentData()
-            monitor = None if screen == "any" else (screen["index"], screen["name"])
-            return found, monitor, None if desktop == "any" else (desktop["id"], desktop["name"])
-
-    class Window(QMainWindow):
-        def __init__(self) -> None:
-            super().__init__()
-            self.setWindowTitle(APP_NAME)
-            self.resize(760, 480)
-            central = QWidget()
-            self.setCentralWidget(central)
-            outer = QVBoxLayout(central)
-            outer.setContentsMargins(20, 18, 20, 18)
-            outer.setSpacing(12)
-            title = QLabel(APP_NAME)
-            font = title.font()
-            font.setPointSizeF(font.pointSizeF() * 1.8)
-            font.setBold(True)
-            title.setFont(font)
-            outer.addWidget(title)
-            how = QLabel("Choose a monitor or desktop right from the app's window: <b>right-click its title bar</b>, "
-                         "open <b>Extensions</b> and pick <b>Always Open on …</b> The window moves there, and the "
-                         "app opens there from then on. <b>Open on Any Monitor</b> and <b>Open on Any Desktop</b> "
-                         "undo it. For full-screen games and other windows without a title bar, use <b>Add an Open "
-                         "App…</b> below.")
-            how.setWordWrap(True)
-            outer.addWidget(how)
-            self.notice = QLabel()
-            self.notice.setWordWrap(True)
-            outer.addWidget(self.notice)
-            self.enable = QPushButton("Turn On the Window Menu Entries")
-            self.enable.clicked.connect(self.turn_on)
-            outer.addWidget(self.enable, 0, Qt.AlignmentFlag.AlignLeft)
-
-            box = QFrame()
-            box.setObjectName("AppsBox")
-            box.setStyleSheet("#AppsBox { border: 2px solid palette(mid); border-radius: 10px; }")
-            box_layout = QVBoxLayout(box)
-            box_layout.setContentsMargins(12, 10, 4, 10)
-            heading_row = QHBoxLayout()
-            heading_row.addWidget(QLabel("<b>Remembered apps</b>"), 1)
-            add = QPushButton("Add an Open App…")
-            add.setToolTip("Choose from the apps that are open now, full-screen games too")
-            add.clicked.connect(self.add_open_app)
-            heading_row.addWidget(add)
-            box_layout.addLayout(heading_row)
-            self.scroll = QScrollArea()
-            self.scroll.setWidgetResizable(True)
-            self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-            box_layout.addWidget(self.scroll, 1)
-            outer.addWidget(box, 1)
-
-            bottom = QHBoxLayout()
-            rules = QLabel("These are ordinary KDE window rules: they also appear in System Settings › "
-                           "Window Rules, and keep working without this app.")
-            rules.setWordWrap(True)
-            rules.setStyleSheet("color: palette(placeholder-text);")
-            bottom.addWidget(rules, 1)
-            open_rules = QPushButton("Open Window Rules")
-            open_rules.clicked.connect(lambda: subprocess.Popen(["systemsettings", "kcm_kwinrules"]))
-            bottom.addWidget(open_rules)
-            outer.addLayout(bottom)
-            footer = QLabel(f"{APP_NAME} {VERSION} · part of Chameleon Tweaks")
-            footer.setStyleSheet("color: palette(placeholder-text); font-size: small;")
-            outer.addWidget(footer)
-            self.inbox = OpenWindowsInbox(self)
-            WindowAdaptor(self.inbox)
-            QDBusConnection.sessionBus().registerObject(WINDOW_PATH, self.inbox)
-            self.load()
-
-        def add_open_app(self) -> None:
-            dialog = AddDialog(self, self.inbox)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                return
-            found, monitor, desktop = dialog.choice()
-            # a window title only names a new rule; a remembered app keeps its name unless its real one is known
-            known = found["named"] or not any(r["wmclass"] == found["wmclass"] for r in remembered())
-            self.apply({"wmclass": found["wmclass"], "app": found["app"] if known else ""},
-                       monitor=monitor, desktop=desktop)
-
-        def load(self) -> None:
-            enabled = script_enabled()
-            self.enable.setVisible(not enabled)
-            self.notice.setText("" if enabled else "The window menu entries are turned off "
-                                                   "(System Settings › KWin Scripts).")
-            self.notice.setVisible(not enabled)
-            holder = QWidget()
-            column = QVBoxLayout(holder)
-            column.setContentsMargins(0, 0, 8, 0)
-            rules = remembered()
-            screens = monitors()
-            desktops = virtual_desktops()
-            if not rules:
-                empty = QLabel("No apps yet. Right-click a window's title bar to choose its monitor or desktop, "
-                               "or click Add an Open App…")
-                empty.setWordWrap(True)
-                empty.setStyleSheet("color: palette(placeholder-text);")
-                column.addWidget(empty)
-            for rule in rules:
-                row = QHBoxLayout()
-                text = QLabel(f"<b>{_html(rule['app'])}</b><br>"
-                              f"<span style='color: gray'>{_html(rule['wmclass'])}</span>")
-                row.addWidget(text, 1)
-                screen_choice = QComboBox()
-                screen_choice.setToolTip("The monitor this app opens on")
-                screen_choice.addItem("Any monitor", "any")
-                for screen in screens:
-                    screen_choice.addItem(screen["label"], screen)
-                current = 0
-                if rule["monitor"]:
-                    current = next((i + 1 for i, m in enumerate(screens) if m["name"] == rule["monitor"]), -1)
-                    if current < 0:              # its monitor isn't connected now: show it, keep it
-                        screen_choice.addItem(f"{rule['monitor']} (not connected)", None)
-                        current = screen_choice.count() - 1
-                screen_choice.setCurrentIndex(current)
-                screen_choice.currentIndexChanged.connect(
-                    lambda _i, r=rule, c=screen_choice: self.change_monitor(r, c.currentData()))
-                row.addWidget(screen_choice)
-                desktop_choice = QComboBox()
-                desktop_choice.setToolTip("The virtual desktop this app opens on")
-                desktop_choice.addItem("Any desktop", "any")
-                for desktop in desktops:
-                    desktop_choice.addItem(desktop["name"], desktop)
-                current = 0
-                if rule["desktop"]:
-                    current = next((i + 1 for i, d in enumerate(desktops) if d["id"] == rule["desktop"]), -1)
-                    if current < 0:              # that desktop was removed: show it, keep it
-                        desktop_choice.addItem(f"{rule['desktop_name']} (removed)", None)
-                        current = desktop_choice.count() - 1
-                desktop_choice.setCurrentIndex(current)
-                desktop_choice.currentIndexChanged.connect(
-                    lambda _i, r=rule, c=desktop_choice: self.change_desktop(r, c.currentData()))
-                row.addWidget(desktop_choice)
-                remove = QPushButton("Remove")
-                remove.clicked.connect(lambda _=False, r=rule: self.remove(r))
-                row.addWidget(remove)
-                column.addLayout(row)
-            column.addStretch(1)
-            self.scroll.setWidget(holder)
-
-        def change_monitor(self, rule: dict, screen) -> None:
-            if screen is None:
-                return
-            monitor = None if screen == "any" else (screen["index"], screen["name"])
-            self.apply(rule, monitor=monitor)
-
-        def change_desktop(self, rule: dict, desktop) -> None:
-            if desktop is None:
-                return
-            self.apply(rule, desktop=None if desktop == "any" else (desktop["id"], desktop["name"]))
-
-        def apply(self, rule: dict, **change) -> None:
-            try:
-                update(rule["wmclass"], rule["app"], **change)
-                sync_script(reload=True)          # the menu's check marks follow
-                # and the app's open windows go there now, as they do from the window menu
-                monitor, desktop = change.get("monitor"), change.get("desktop")
-                move_open_windows(rule["wmclass"], monitor[1] if monitor else None, desktop[0] if desktop else None)
-            except (ValueError, OSError, subprocess.SubprocessError) as error:
-                QMessageBox.warning(self, APP_NAME, f"Couldn't save the change: {error}")
-            QTimer.singleShot(0, self.load)       # not while the drop-down that sent this is in use
-
-        def remove(self, rule: dict) -> None:
-            try:
-                forget_all(rule["wmclass"])
-                sync_script(reload=True)
-            except (OSError, subprocess.SubprocessError) as error:
-                QMessageBox.warning(self, APP_NAME, f"Couldn't remove the rule: {error}")
-            self.load()
-
-        def turn_on(self) -> None:
-            try:
-                enable_script()
-            except (OSError, subprocess.SubprocessError) as error:
-                QMessageBox.warning(self, APP_NAME, f"Couldn't turn it on: {error}")
-            self.load()
-
-        def changeEvent(self, event) -> None:
-            super().changeEvent(event)
-            if event.type() == event.Type.ActivationChange and self.isActiveWindow():
-                self.load()          # rules may have changed from the window menu meanwhile
-
+    os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "org.kde.desktop")
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("Gumshoe.Tech")
@@ -834,13 +731,19 @@ def run_window() -> int:
         sync_script()                # the script's check marks follow the rules, even ones removed elsewhere
     except (OSError, subprocess.SubprocessError):
         pass
-    window = Window()
-    window.show()
+    backend = Backend()
+    engine = QQmlApplicationEngine()
+    engine.setInitialProperties({"backend": backend})
+    engine.load(QUrl.fromLocalFile(str(qml_file())))
+    if not engine.rootObjects():
+        print("The window couldn't be loaded. Are kf6-kirigami-imports and kirigami-addons6 installed?",
+              file=sys.stderr)
+        return 1
     return app.exec()
 
 
-def _html(text: str) -> str:
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def qml_file() -> Path:
+    return Path(__file__).resolve().with_name("qml") / "Main.qml"
 
 
 if __name__ == "__main__":
