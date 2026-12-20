@@ -6,6 +6,6 @@ Comment=Choose which monitor an app opens on
 Exec=chameleon-monitors
 Icon=chameleon-monitors
 Terminal=false
-Categories=System;Settings;Qt;
+Categories=Qt;KDE;Settings;HardwareSettings;
 Keywords=chameleon;monitor;screen;display;window;rule;open on;
 StartupNotify=true
